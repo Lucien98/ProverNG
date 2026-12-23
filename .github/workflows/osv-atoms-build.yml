@@ -39,3 +39,14 @@ jobs:
         run: make release BOOST=/usr SRC_PATH=src
       - name: CLI smoke test
         run: LD_LIBRARY_PATH="$PWD/lib" ./bin/verify --help
+      - name: Atomic PINI and second-order MO-SNI regression
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+          for case in pini_global_extra_domain mosni_order2_cross_leak; do
+            ./bin/verify --cores 1 --insfile "test/regression/$case.nl" --atomsfile "test/regression/$case.atoms" --verbose false | tee "/tmp/$case.log"
+          done
+          grep -q 'PINI.standard.*FAIL' /tmp/pini_global_extra_domain.log
+          grep -q 'PINI.robust.*FAIL' /tmp/pini_global_extra_domain.log
+          grep -q 'MO-SNI.standard.*FAIL' /tmp/mosni_order2_cross_leak.log
+          grep -q 'MO-SNI.robust.*FAIL' /tmp/mosni_order2_cross_leak.log
