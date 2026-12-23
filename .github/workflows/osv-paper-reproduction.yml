@@ -1,0 +1,65 @@
+name: OSV paper verdict reproduction
+on:
+  push:
+    branches:
+      - feature/osv-atoms
+jobs:
+  build-and-test:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source without external Actions downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "https://github.com/${GH_REPO}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          fetched=0
+          for attempt in 1 2 3 4 5 6; do
+            if timeout 90s git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" fetch --depth=1 origin "$GH_SHA"; then
+              fetched=1
+              break
+            fi
+            echo "GitHub fetch attempt ${attempt} failed; retrying..."
+            sleep 5
+          done
+          test "$fetched" -eq 1
+          git checkout -f FETCH_HEAD
+          git clean -fdx
+      - name: Compile and execute header-only unit tests
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Iinc test/unit_atom_mosni.cpp -o /tmp/osv-unit-atom-mosni
+          /tmp/osv-unit-atom-mosni
+      - name: Build ProverNG atom extension
+        run: make release BOOST=/usr SRC_PATH=src
+      - name: CLI smoke test
+        run: LD_LIBRARY_PATH="$PWD/lib" ./bin/verify --help
+      - name: Reproduce five paper benchmarks
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+          mkdir -p /tmp/osv-paper
+          for case in experiments/generated/gf22_mul_bad_reuse_r_refresh experiments/generated/gf22_comp_bad_reuse_r_refresh experiments/generated/gf22_mul_good_refresh experiments/generated/gf22_comp_good_refresh test/regression/gf22_a_b_ab_dom_indep; do
+            ./bin/verify --cores 1 --insfile "$case.nl" --atomsfile "$case.atoms" --mosni-order 1 --verbose false | tee "/tmp/osv-paper/$(basename "$case").log"
+          done
+          python3 - <<'PY'
+          import pathlib,re
+          mismatches=[]
+          for p in sorted(pathlib.Path('/tmp/osv-paper').glob('*.log')):
+              bad='bad_reuse' in p.name
+              for notion in ('NI','SNI','PINI','MO-SNI'):
+                  for model in ('standard','robust'):
+                      expected='FAIL' if bad or (notion=='MO-SNI' and model=='robust') else 'PASS'
+                      lines=[l for l in p.read_text().splitlines() if re.search(r'\] '+notion+r'\.'+model+r'\s',l)]
+                      actual=next((v for v in ('PASS','FAIL') if len(lines)==1 and v in lines[0]),'MISSING')
+                      print(p.stem,notion,model,expected,actual)
+                      if expected!=actual: mismatches.append((p.stem,notion,model,expected,actual))
+          assert len(list(pathlib.Path('/tmp/osv-paper').glob('*.log')))==5
+          print('MISMATCHES',mismatches)
+          assert not mismatches
+          PY
