@@ -1655,7 +1655,7 @@ check_NI_family_atoms(Circuit &model,
                       SimulationPolicy policy)
 {
     LACE_ME;
-    std::vector<Node> positions = (robustModel) ? local_get_nodes_of_types(model, i_rprobes) : local_get_nodes_of_types(model, i_sprobes);
+    std::vector<Node> positions = (robustModel) ? local_get_nodes_of_types(model, std::set<std::string>{"reg"}) : local_get_nodes_of_types(model, sprobes);
     int minimal = local_get_minimal_sharing(inputs);
     securityOrder = 0;
     if (probingOrder == 0 || inputs[minimal].size() < 2 || inputs[minimal].size() < probingOrder) {
@@ -1732,8 +1732,8 @@ Silver::check_MOSNI_atoms(Circuit &model,
 {
     LACE_ME;
     std::vector<Node> positions = robustModel
-        ? local_get_nodes_of_types(model, i_rprobes)
-        : local_get_nodes_of_types(model, i_sprobes);
+        ? local_get_nodes_of_types(model, std::set<std::string>{"reg"})
+        : local_get_nodes_of_types(model, sprobes);
     int minimal = local_get_minimal_sharing(inputs);
     securityOrder = 0;
     if (probingOrder == 0 || inputs[minimal].size() < 2) {
