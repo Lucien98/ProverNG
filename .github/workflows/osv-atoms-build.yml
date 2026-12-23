@@ -1,0 +1,41 @@
+name: ProverNG atom integration build
+on:
+  push:
+    branches:
+      - feature/osv-atoms
+jobs:
+  build-and-test:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source without external Actions downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "https://github.com/${GH_REPO}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          fetched=0
+          for attempt in 1 2 3 4 5 6; do
+            if timeout 90s git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" fetch --depth=1 origin "$GH_SHA"; then
+              fetched=1
+              break
+            fi
+            echo "GitHub fetch attempt ${attempt} failed; retrying..."
+            sleep 5
+          done
+          test "$fetched" -eq 1
+          git checkout -f FETCH_HEAD
+          git clean -fdx
+      - name: Compile and execute header-only unit tests
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Iinc test/unit_atom_mosni.cpp -o /tmp/osv-unit-atom-mosni
+          /tmp/osv-unit-atom-mosni
+      - name: Build ProverNG atom extension
+        run: make release BOOST=/usr SRC_PATH=src
+      - name: CLI smoke test
+        run: LD_LIBRARY_PATH="$PWD/lib" ./bin/verify --help
