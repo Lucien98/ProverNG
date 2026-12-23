@@ -1,0 +1,13 @@
+shares 3
+input A 0: 0
+input A 1: 1
+input A 2: 2
+input B 0: 3
+input B 1: 4
+input B 2: 5
+output X 0: 17
+output X 1: 18
+output X 2: 19
+output Y 0: 20
+output Y 1: 21
+output Y 2: 22
