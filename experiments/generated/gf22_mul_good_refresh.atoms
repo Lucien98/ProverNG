@@ -1,0 +1,6 @@
+input X 0: 0 2
+input X 1: 1 3
+input Y 0: 4 6
+input Y 1: 5 7
+output Z 0: 86 88
+output Z 1: 87 89
