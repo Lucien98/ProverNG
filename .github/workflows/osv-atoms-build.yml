@@ -50,3 +50,14 @@ jobs:
           grep -q 'PINI.robust.*FAIL' /tmp/pini_global_extra_domain.log
           grep -q 'MO-SNI.standard.*FAIL' /tmp/mosni_order2_cross_leak.log
           grep -q 'MO-SNI.robust.*FAIL' /tmp/mosni_order2_cross_leak.log
+      - name: Positive grouped-share regression and existing simulator witness
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$PWD/lib:${LD_LIBRARY_PATH:-}"
+          ./bin/verify --cores 1 --insfile test/regression/gf22_a_b_ab_dom_indep.nl --atomsfile test/regression/gf22_a_b_ab_dom_indep.atoms --verbose false | tee /tmp/grouped-positive.log
+          ./bin/verify --cores 1 --insfile test/regression/proverng_false_pos2.nl --verbose false | tee /tmp/proverng-witness.log
+          for notion in NI SNI PINI; do
+            for model in standard robust; do
+              grep -q "^.*] $notion\\.$model .*PASS" /tmp/grouped-positive.log
+            done
+          done
