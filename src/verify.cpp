@@ -80,6 +80,8 @@ po::options_description build_argument_parser(
     ("verilog-module_name",po::value<std::string>(&cfg->MODULE)->default_value("test"),
         "Module contained within the verilog source to verify.")
 
+    ("atomsfile", po::value<std::string>()->default_value(""), "Atomic interface sidecar")
+    ("mosni-order", po::value<int>()->default_value(-1), "MO-SNI order")
     ("insfile",po::value<std::string>(&cfg->INSFILE)->default_value("test.nl"),
         "Instruction list to parse and process. Either externally provided or result of verilog parser")
     ;
@@ -153,6 +155,39 @@ int main (int argc, char * argv[]) {
     std::map<int, Probes> inputs = Silver::elaborate(model);
     if (cfg.VERBOSE) INFO("Elaborate: " + str(num_vertices(model)) + " gate(s) / " + str(num_edges(model))  + " signal(s)\n");
 
+    std::vector<std::vector<uint32_t>> inputShares, outputShares;
+    for (auto it = vertices(model).first; it != vertices(model).second; ++it) {
+        auto &groups = model[*it].getType() == "in" ? inputShares : outputShares;
+        if (model[*it].getType() != "in" && model[*it].getType() != "out") continue;
+        int idx = model[*it].getSharing().first;
+        if (idx < 0) throw std::runtime_error("Invalid share annotation");
+        if (groups.size() <= (size_t)idx) groups.resize(idx+1);
+        groups[idx].push_back(*it);
+    }
+    /* Build atomic input/output interface.  If no sidecar is provided,
+     * use the compatibility default requested by the artifact:
+     *   - each annotated input bit variable is one input atom;
+     *   - all output bit variables form one output atom, grouped by share index.
+     */
+    AtomInterface atoms;
+    std::string default_atoms = dut.substr(0, dut.find_last_of(".")) + ".atoms";
+    try {
+        if (!vm["atomsfile"].as<std::string>().empty()) {
+            atoms = parse_atom_interface_file(vm["atomsfile"].as<std::string>());
+            if (cfg.VERBOSE) INFO("Atoms: " + vm["atomsfile"].as<std::string>() + "\n");
+        } else if (atom_file_exists(default_atoms)) {
+            atoms = parse_atom_interface_file(default_atoms);
+            if (cfg.VERBOSE) INFO("Atoms: " + default_atoms + "\n");
+        } else {
+            atoms = default_atom_interface_from_annotations(inputShares, outputShares);
+            if (cfg.VERBOSE) INFO("Atoms: default interface (input bits atomic, all outputs one atom)\n");
+        }
+        validate_atom_interface(atoms, inputShares, outputShares);
+    } catch (const std::exception &e) {
+        std::cerr << "[ERR-ATOMS] " << e.what() << std::endl;
+        return 2; // no PASS can be reported for an incomplete interface
+    }
+
     /* Find smallest sharing */
     for (int index = 0; index < inputs.size(); index++) {
         minimal = (inputs[index].size() < inputs[minimal].size()) ? index : minimal;
@@ -190,46 +225,63 @@ int main (int argc, char * argv[]) {
 
     // } else { std::cout << std::endl; } 
 
+    int securityOrder = 0;
+    int mosni_order = vm["mosni-order"].as<int>();
+    if (mosni_order == -1) mosni_order = order;
+    if (mosni_order < 1 || mosni_order > order) return 2;
     /* Standard non-interference */
-    probes = Silver::check_NI(model, inputs, order, false);
 
-    if (probes.size() - 1 != 0) INFO("NI.standard      (d \u2264 " + str(probes.size() - 1) + ") -- \033[1;32mPASS\033[0m.");
-    else                        INFO("NI.standard      (d \u2264 " + str(probes.size() - 0) + ") -- \033[1;31mFAIL\033[0m.");
+    probes = Silver::check_NI_atoms(model, inputs, atoms, order, false, securityOrder);
+
+    if (securityOrder >= order) INFO("NI.standard      (d \u2264 " + str(securityOrder) + ") -- \033[1;32mPASS\033[0m.");
+    else                    INFO("NI.standard      (d \u2264 1) -- \033[1;31mFAIL\033[0m.");
     if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
 
     /* Robust non-interference */
-    probes = Silver::check_NI(model, inputs, order, true);
 
-    if (probes.size() - 1 != 0) INFO("NI.robust        (d \u2264 " + str(probes.size() - 1) + ") -- \033[1;32mPASS\033[0m.");
-    else                        INFO("NI.robust        (d \u2264 " + str(probes.size() - 0) + ") -- \033[1;31mFAIL\033[0m.");
+    probes = Silver::check_NI_atoms(model, inputs, atoms, order, true, securityOrder);
+
+    if (securityOrder >= order) INFO("NI.robust        (d \u2264 " + str(securityOrder) + ") -- \033[1;32mPASS\033[0m.");
+    else                    INFO("NI.robust        (d \u2264 1) -- \033[1;31mFAIL\033[0m.");
     if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
-    
-    /* Standard strong non-interference */
-    probes = Silver::check_SNI(model, inputs, order, false);
 
-    if (probes.size() - 1 != 0) INFO("SNI.standard     (d \u2264 " + str(probes.size() - 1) + ") -- \033[1;32mPASS\033[0m.");
-    else                        INFO("SNI.standard     (d \u2264 " + str(probes.size() - 0) + ") -- \033[1;31mFAIL\033[0m.");
+    /* Standard strong non-interference */
+    probes = Silver::check_SNI_atoms(model, inputs, atoms, order, false, securityOrder);
+
+    if (securityOrder >= order) INFO("SNI.standard     (d \u2264 " + str(securityOrder) + ") -- \033[1;32mPASS\033[0m.");
+    else                        INFO("SNI.standard     (d \u2264 1) -- \033[1;31mFAIL\033[0m.");
     if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
 
     /* Robust strong non-interference */
-    probes = Silver::check_SNI(model, inputs, order, true);
+    probes = Silver::check_SNI_atoms(model, inputs, atoms, order, true, securityOrder);
 
-    if (probes.size() - 1 != 0) INFO("SNI.robust       (d \u2264 " + str(probes.size() - 1) + ") -- \033[1;32mPASS\033[0m.");
-    else                        INFO("SNI.robust       (d \u2264 " + str(probes.size() - 0) + ") -- \033[1;31mFAIL\033[0m.");
+    if (securityOrder >= order) INFO("SNI.robust       (d \u2264 " + str(securityOrder) + ") -- \033[1;32mPASS\033[0m.");
+    else                        INFO("SNI.robust       (d \u2264 1) -- \033[1;31mFAIL\033[0m.");
     if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
     
     /* Standard probe-isolating non-interference */
-    probes = Silver::check_PINI(model, inputs, order, false);
+    probes = Silver::check_PINI_atoms(model, inputs, atoms, order, false, securityOrder);
 
-    if (probes.size() - 1 != 0) INFO("PINI.standard    (d \u2264 " + str(probes.size() - 1) + ") -- \033[1;32mPASS\033[0m.");
-    else                        INFO("PINI.standard    (d \u2264 " + str(probes.size() - 0) + ") -- \033[1;31mFAIL\033[0m.");
+    if (securityOrder >= order) INFO("PINI.standard    (d \u2264 " + str(securityOrder) + ") -- \033[1;32mPASS\033[0m.");
+    else                        INFO("PINI.standard    (d \u2264 1) -- \033[1;31mFAIL\033[0m.");
     if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
 
     /* Robust probe-isolating non-interference */
-    probes = Silver::check_PINI(model, inputs, order, true);
+    probes = Silver::check_PINI_atoms(model, inputs, atoms, order, true, securityOrder);
 
-    if (probes.size() - 1 != 0) INFO("PINI.robust      (d \u2264 " + str(probes.size() - 1) + ") -- \033[1;32mPASS\033[0m.");
-    else                        INFO("PINI.robust      (d \u2264 " + str(probes.size() - 0) + ") -- \033[1;31mFAIL\033[0m.");
+    if (securityOrder >= order) INFO("PINI.robust      (d \u2264 " + str(securityOrder) + ") -- \033[1;32mPASS\033[0m.");
+    else                        INFO("PINI.robust      (d \u2264 1) -- \033[1;31mFAIL\033[0m.");
+    if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
+
+    /* Arbitrary-order MO-SNI over independently indexed GF(2) output objects. */
+    probes = Silver::check_MOSNI_atoms(model, inputs, atoms, outputShares, mosni_order, false, securityOrder);
+    if (securityOrder >= mosni_order) INFO("MO-SNI.standard (d <= " + str(mosni_order) + ") -- \033[1;32mPASS\033[0m.");
+    else                              INFO("MO-SNI.standard (d <= " + str(mosni_order) + ") -- \033[1;31mFAIL\033[0m.");
+    if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
+
+    probes = Silver::check_MOSNI_atoms(model, inputs, atoms, outputShares, mosni_order, true, securityOrder);
+    if (securityOrder >= mosni_order) INFO("MO-SNI.robust   (d <= " + str(mosni_order) + ") -- \033[1;32mPASS\033[0m.");
+    else                              INFO("MO-SNI.robust   (d <= " + str(mosni_order) + ") -- \033[1;31mFAIL\033[0m.");
     if (cfg.VERBOSE) { std::cout << "\t>> Probes: "; Silver::print_node_vector(model, probes); } else { std::cout << std::endl; }
 
     /* Standard uniformity check */
