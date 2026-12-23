@@ -42,6 +42,7 @@
 #include "boost/graph/topological_sort.hpp"
 
 #include "NodeContext.hpp"
+#include "AtomInterface.hpp"
 
 #define PARTITION_CLOCK_CYCLES 0
 
@@ -83,6 +84,11 @@ public:
     static std::vector<Node> check_PINI(Circuit &model, std::map<int, Probes> inputs, const int probingOrder, const bool robustModel);
 
     static std::vector<Node> check_SNI(Circuit &model, std::map<int, Probes> inputs, const int probingOrder, const bool robustModel);
+
+    static std::vector<Node> check_NI_atoms(Circuit &model, std::map<int, Probes> inputs, const AtomInterface &atoms, const int probingOrder, const bool robustModel, int & securityOrder);
+    static std::vector<Node> check_PINI_atoms(Circuit &model, std::map<int, Probes> inputs, const AtomInterface &atoms, const int probingOrder, const bool robustModel, int & securityOrder);
+    static std::vector<Node> check_SNI_atoms(Circuit &model, std::map<int, Probes> inputs, const AtomInterface &atoms, const int probingOrder, const bool robustModel, int & securityOrder);
+    static std::vector<Node> check_MOSNI_atoms(Circuit &model, std::map<int, Probes> inputs, const AtomInterface &atoms, std::vector<std::vector<uint32_t>> outputShares, const int probingOrder, const bool robustModel, int & securityOrder);
 
     static void print_node_vector(const Circuit &model, const std::vector<Node> nodes);
 
