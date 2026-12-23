@@ -162,7 +162,11 @@ int main (int argc, char * argv[]) {
         int idx = model[*it].getSharing().first;
         if (idx < 0) throw std::runtime_error("Invalid share annotation");
         if (groups.size() <= (size_t)idx) groups.resize(idx+1);
-        groups[idx].push_back(*it);
+        int share = model[*it].getSharing().second;
+        if (share < 0) throw std::runtime_error("Invalid share index");
+        if (groups[idx].size() <= (size_t)share) groups[idx].resize(share+1, UINT32_MAX);
+        if (groups[idx][share] != UINT32_MAX) throw std::runtime_error("Duplicate share annotation");
+        groups[idx][share] = *it;
     }
     /* Build atomic input/output interface.  If no sidecar is provided,
      * use the compatibility default requested by the artifact:
