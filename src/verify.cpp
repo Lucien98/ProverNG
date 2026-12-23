@@ -147,7 +147,8 @@ int main (int argc, char * argv[]) {
     /* Parse circuit from text file*/
     INFO("Netlist: " + dut + "\n");
     model = Silver::parse(dut);
-    int res2 = Silver::parse_tran(tran_file, cycles);
+    // Transitional probing is not invoked by the atom-aware checks below.
+    // Do not require a transition sidecar for standard or robust verification.
 
     if (cfg.VERBOSE) INFO("Parse: " + str(num_vertices(model)) + " gate(s) / " + str(num_edges(model))  + " signal(s)\n");
 
