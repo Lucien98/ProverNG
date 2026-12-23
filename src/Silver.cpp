@@ -31,6 +31,9 @@
 
 #include <util.hpp>
 #include <Silver.hpp>
+#include <ExternalProbingSetEnumerator.hpp>
+#include <algorithm>
+#include <stdexcept>
 
 #include <sylvan/sylvan_ext.h>
 
@@ -1456,4 +1459,330 @@ Silver::inter_vector_combinations_xor(const std::vector<std::vector<Bdd>> &intra
     }
 
     return true;
+}
+
+
+enum class SimulationPolicy { NI, SNI, PINI };
+static std::vector<Node> local_get_nodes_of_types(Circuit &model, const std::set<std::string> types)
+{
+    std::vector<Node> selection;
+    for (auto gate = vertices(model).first; gate != vertices(model).second; gate++)
+        if (types.find(model[*gate].getType()) != types.end()) selection.push_back(*gate);
+    return selection;
+}
+
+static int local_get_minimal_sharing(std::map<int, Probes> inputs)
+{
+    int minimal = 0;
+    for (std::map<int, Probes>::const_iterator it = inputs.begin(); it != inputs.end(); ++it) {
+        if (inputs[minimal].size() > it->second.size()) minimal = it->first;
+    }
+    return minimal;
+}
+
+static std::vector<uint32_t> sorted_unique(std::vector<uint32_t> v)
+{
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
+static bool contains_u32(const std::vector<uint32_t> &v, uint32_t x)
+{
+    return std::find(v.begin(), v.end(), x) != v.end();
+}
+
+static std::vector<uint32_t> observation_variables_for_probes(Circuit &model,
+                                                              const std::vector<Node> &probes,
+                                                              bool robustModel)
+{
+    if (probes.empty()) return std::vector<uint32_t>();
+
+    Bdd observation = Bdd::bddOne();
+    if (robustModel) {
+        observation = model[probes[0]].getRegisters();
+        for (size_t i = 1; i < probes.size(); ++i) observation &= model[probes[i]].getRegisters();
+    } else {
+        observation = Bdd::bddVar(probes[0]);
+        for (size_t i = 1; i < probes.size(); ++i) observation &= Bdd::bddVar(probes[i]);
+    }
+
+    std::vector<uint32_t> extended = BddSet(observation).toVector();
+    return sorted_unique(extended);
+}
+
+static std::map<int, std::set<int> > selected_atom_indices_from_candidate(const AtomInterface &atoms,
+                                                                          const std::vector<uint32_t> &candidateS)
+{
+    std::map<int, std::set<int> > result;
+    for (size_t i = 0; i < candidateS.size(); ++i) {
+        std::map<uint32_t, std::pair<int,int> >::const_iterator it = atoms.inputNodeToAtomIndex.find(candidateS[i]);
+        if (it != atoms.inputNodeToAtomIndex.end()) {
+            result[it->second.first].insert(it->second.second);
+        }
+    }
+    return result;
+}
+
+static bool minimal_candidate_satisfies_policy(const AtomInterface &atoms,
+                                               const std::vector<uint32_t> &candidateS,
+                                               const std::set<int> &outputIndices,
+                                               int total_order,
+                                               int output_probe_count,
+                                               SimulationPolicy policy)
+{
+    int internal_limit = total_order - output_probe_count;
+    std::map<int, std::set<int> > profile = selected_atom_indices_from_candidate(atoms, candidateS);
+    if (policy == SimulationPolicy::NI) {
+        for (std::map<int, std::set<int> >::const_iterator it = profile.begin(); it != profile.end(); ++it) {
+            if ((int)it->second.size() > total_order) return false;
+        }
+        return true;
+    }
+    if (policy == SimulationPolicy::SNI) {
+        for (std::map<int, std::set<int> >::const_iterator it = profile.begin(); it != profile.end(); ++it) {
+            if ((int)it->second.size() > internal_limit) return false;
+        }
+        return true;
+    }
+    // PINI: there must be one common extra-index set J, shared by all input atoms.
+    // Output indices are free; the union of all additional input-share indices must
+    // have cardinality at most internal_limit.
+    std::set<int> extraIndices;
+    for (std::map<int, std::set<int> >::const_iterator it = profile.begin(); it != profile.end(); ++it) {
+        for (std::set<int>::const_iterator j = it->second.begin(); j != it->second.end(); ++j) {
+            if (outputIndices.find(*j) == outputIndices.end()) extraIndices.insert(*j);
+        }
+    }
+    return (int)extraIndices.size() <= internal_limit;
+}
+
+
+/* Atom-aware adaptation of ProverNG's original domain-prediction,
+ * per-product independence test and simulator union. */
+static bool atom_product_independent(Circuit &model, Bdd observation,
+    const std::vector<uint32_t>& combination,
+    const std::vector<uint32_t>& complement, int varcount)
+{
+    LACE_ME;
+    if (combination.size() >= 63 || complement.size() >= 63)
+        throw std::runtime_error("Simulator product enumeration exceeds mask width");
+    for (uint64_t s = 0; s < (1ULL << combination.size()); ++s) {
+        Bdd simulate = observation;
+        for (size_t elem = 0; elem < combination.size(); ++elem)
+            if (s & (1ULL << elem)) simulate &= model[combination[elem]].getFunction();
+        for (uint64_t r = 1; r < (1ULL << complement.size()); ++r) {
+            Bdd free = Bdd::bddOne();
+            for (size_t elem = 0; elem < complement.size(); ++elem)
+                if (r & (1ULL << elem)) free &= model[complement[elem]].getFunction();
+            if (!CALL(mtbdd_statindependence, simulate.GetBDD(), varcount,
+                      free.GetBDD(), varcount)) return false;
+        }
+    }
+    return true;
+}
+
+static bool atom_proverng_selection(Circuit &model, const AtomInterface &atoms,
+    const std::vector<Node>& probes, const std::vector<uint32_t>& extended,
+    int order, int output_count, const std::set<int>& outputIndices,
+    SimulationPolicy policy, int varcount)
+{
+    std::set<uint32_t> simulation_set;
+    std::set<int> fields;
+    if (policy == SimulationPolicy::PINI) fields = outputIndices;
+    for (Node probe : probes)
+        if ((policy != SimulationPolicy::PINI || model[probe].getType() != "out")
+            && model[probe].getField().first >= 0)
+            fields.insert(model[probe].getField().first);
+    if (extended.size() >= 63)
+        throw std::runtime_error("Observation product enumeration exceeds mask width");
+    for (uint64_t comb = 1; comb < (1ULL << extended.size()); ++comb) {
+        Bdd observation = Bdd::bddOne();
+        for (size_t elem = 0; elem < extended.size(); ++elem)
+            if (comb & (1ULL << elem)) observation &= model[extended[elem]].getFunction();
+        std::vector<uint32_t> variables = BddSet(observation.Support()).toVector();
+        std::vector<uint32_t> support, prediction;
+        for (uint32_t v : variables) {
+            if (!atoms.inputNodeToAtomIndex.count(v)) continue;
+            support.push_back(v);
+            if (fields.count(model[v].getField().first)) prediction.push_back(v);
+        }
+        if (policy != SimulationPolicy::PINI &&
+            std::all_of(support.begin(), support.end(), [&](uint32_t v) {
+                return simulation_set.count(v) != 0;
+            })) continue;
+        auto test = [&](const std::vector<uint32_t>& candidate) {
+            std::vector<uint32_t> complement;
+            for (uint32_t v : support)
+                if (std::find(candidate.begin(), candidate.end(), v) == candidate.end())
+                    complement.push_back(v);
+            return atom_product_independent(model, observation, candidate, complement, varcount);
+        };
+        bool independent = false;
+        if (!fields.empty() && minimal_candidate_satisfies_policy(atoms, prediction,
+            outputIndices, order, output_count, policy) && test(prediction)) {
+            simulation_set.insert(prediction.begin(), prediction.end());
+            independent = true;
+        }
+        // Adapt the original per-input subset fallback to logical atom budgets.
+        // Enumerate supported coordinates, not arbitrary unrelated inputs.
+        if (support.size() >= 63)
+            throw std::runtime_error("Input subset enumeration exceeds mask width");
+        for (uint64_t mask = 0; !independent && mask < (1ULL << support.size()); ++mask) {
+            std::vector<uint32_t> candidate;
+            for (size_t j = 0; j < support.size(); ++j)
+                if (mask & (1ULL << j)) candidate.push_back(support[j]);
+            if (!minimal_candidate_satisfies_policy(atoms, candidate, outputIndices,
+                    order, output_count, policy)) continue;
+            if (test(candidate)) {
+                simulation_set.insert(candidate.begin(), candidate.end());
+                independent = true;
+            }
+        }
+        if (!independent) return false;
+    }
+    std::vector<uint32_t> selected(simulation_set.begin(), simulation_set.end());
+    return minimal_candidate_satisfies_policy(atoms, selected, outputIndices,
+                                               order, output_count, policy);
+}
+static std::vector<Node>
+check_NI_family_atoms(Circuit &model,
+                      std::map<int, Probes> inputs,
+                      const AtomInterface &atoms,
+                      const int probingOrder,
+                      const bool robustModel,
+                      int &securityOrder,
+                      SimulationPolicy policy)
+{
+    LACE_ME;
+    std::vector<Node> positions = (robustModel) ? local_get_nodes_of_types(model, i_rprobes) : local_get_nodes_of_types(model, i_sprobes);
+    int minimal = local_get_minimal_sharing(inputs);
+    securityOrder = 0;
+    if (probingOrder == 0 || inputs[minimal].size() < 2 || inputs[minimal].size() < probingOrder) {
+        securityOrder = inputs[minimal].size() - 1;
+        return inputs[minimal];
+    }
+
+    int varcount = 0;
+    for (auto node = vertices(model).first; node != vertices(model).second; node++)
+        if (model[*node].getType() == "in" || model[*node].getType() == "ref") varcount++;
+
+    for (int order = 1; order <= probingOrder; order++) {
+        for (int output_count = order; output_count >= 0; --output_count) {
+            int internal_count = order - output_count;
+            if (internal_count > (int)positions.size()) continue;
+            std::vector<uint32_t> out;
+            std::set<int> outputIndices;
+            ExternalProbingSetEnumerator e(atoms.outputShares, output_count,
+                                           policy == SimulationPolicy::NI ? SecurityNotion::NI :
+                                           (policy == SimulationPolicy::SNI ? SecurityNotion::SNI : SecurityNotion::PINI));
+            while (e.Next(out, outputIndices)) {
+                Combination ips_enumerator(positions.size(), internal_count);
+                do {
+                    std::vector<Node> probes;
+                    for (size_t i = 0; i < out.size(); ++i) probes.push_back((Node)out[i]);
+                    if (internal_count > 0) {
+                        std::vector<int> answer = ips_enumerator.getAnswer();
+                        for (size_t i = 0; i < answer.size(); ++i) probes.push_back(positions[answer[i]]);
+                    }
+                    if (probes.empty()) continue;
+                    std::vector<uint32_t> extended = observation_variables_for_probes(model, probes, robustModel);
+                    std::vector<uint32_t> minimalS;
+                    if (!atom_proverng_selection(model, atoms, probes, extended, order, output_count, outputIndices, policy, varcount)) {
+                        securityOrder = order - 1;
+                        return probes;
+                    }
+                } while (ips_enumerator.next());
+            }
+        }
+    }
+    securityOrder = inputs[minimal].size() - 1;
+    return inputs[minimal];
+}
+
+std::vector<Node>
+Silver::check_NI_atoms(Circuit &model, std::map<int, Probes> inputs, const AtomInterface &atoms, const int probingOrder, const bool robustModel, int & securityOrder)
+{
+    return check_NI_family_atoms(model, inputs, atoms, probingOrder, robustModel, securityOrder, SimulationPolicy::NI);
+}
+
+std::vector<Node>
+Silver::check_SNI_atoms(Circuit &model, std::map<int, Probes> inputs, const AtomInterface &atoms, const int probingOrder, const bool robustModel, int & securityOrder)
+{
+    return check_NI_family_atoms(model, inputs, atoms, probingOrder, robustModel, securityOrder, SimulationPolicy::SNI);
+}
+
+std::vector<Node>
+Silver::check_PINI_atoms(Circuit &model, std::map<int, Probes> inputs, const AtomInterface &atoms, const int probingOrder, const bool robustModel, int & securityOrder)
+{
+    return check_NI_family_atoms(model, inputs, atoms, probingOrder, robustModel, securityOrder, SimulationPolicy::PINI);
+}
+
+
+/* Non-interference */
+
+std::vector<Node>
+Silver::check_MOSNI_atoms(Circuit &model,
+                          std::map<int, Probes> inputs,
+                          const AtomInterface &atoms,
+                          std::vector<std::vector<uint32_t> > outputShares,
+                          const int probingOrder,
+                          const bool robustModel,
+                          int & securityOrder)
+{
+    LACE_ME;
+    std::vector<Node> positions = robustModel
+        ? local_get_nodes_of_types(model, i_rprobes)
+        : local_get_nodes_of_types(model, i_sprobes);
+    int minimal = local_get_minimal_sharing(inputs);
+    securityOrder = 0;
+    if (probingOrder == 0 || inputs[minimal].size() < 2) {
+        securityOrder = inputs[minimal].size() - 1;
+        return inputs[minimal];
+    }
+
+    int varcount = 0;
+    for (auto node = vertices(model).first; node != vertices(model).second; node++)
+        if (model[*node].getType() == "in" || model[*node].getType() == "ref") varcount++;
+
+    // A multi-output probe observes one share of every Boolean output.
+    // For t_o probes, choose t_o indices independently for each output,
+    // as in the paper's MO-SNI definition. Enumerate all mixtures with
+    // t_i internal probes and t_i + t_o <= probingOrder.
+    for (int order = 1; order <= probingOrder; ++order) {
+        for (int output_count = order; output_count >= 0; --output_count) {
+            const int internal_count = order - output_count;
+            if (internal_count > (int)positions.size()) continue;
+
+            MOSNIOutputSetEnumerator outputs(outputShares, output_count);
+            std::vector<uint32_t> out;
+            std::set<int> outputIndices;
+            while (outputs.Next(out, outputIndices)) {
+                Combination internals(positions.size(), internal_count);
+                do {
+                    std::vector<Node> probes;
+                    for (size_t i = 0; i < out.size(); ++i)
+                        probes.push_back((Node)out[i]);
+                    if (internal_count > 0) {
+                        std::vector<int> chosen = internals.getAnswer();
+                        for (size_t i = 0; i < chosen.size(); ++i)
+                            probes.push_back(positions[chosen[i]]);
+                    }
+                    if (probes.empty()) continue;
+                    const std::vector<uint32_t> extended =
+                        observation_variables_for_probes(model, probes, robustModel);
+                    std::vector<uint32_t> minimalS;
+                    // For MO-SNI, t_i is the *only* permitted input-share
+                    // budget, even though t_o output probes each expose
+                    // one share of every Boolean output object.
+                    if (!atom_proverng_selection(model, atoms, probes, extended, order, output_count, outputIndices, SimulationPolicy::SNI, varcount)) {
+                        securityOrder = order - 1;
+                        return probes;
+                    }
+                } while (internals.next());
+            }
+        }
+    }
+    securityOrder = probingOrder;
+    return inputs[minimal];
 }
