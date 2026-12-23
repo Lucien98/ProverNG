@@ -75,4 +75,57 @@ split(const std::string line, char delimiter)
     return tokens;
 }
 
+#include <cassert>
+struct Combination {
+    const int m; // Number of positions in the solution
+    std::vector<int> answer; // Current solution, a sorted sequence of length m
+    const int max_value;  // Maximum possible value
+    int total;
+
+    Combination(int n, const int m)
+        : m(m)
+        , answer(m)
+        , max_value(n - 1)
+    {
+        total = 0;
+        // Copy the first m elements to answer as initial solution
+        for (int i = 0; i < m; ++i) {
+            answer[i] = i;
+        }
+    }
+
+    void print() const {
+        for (auto e : answer)
+            std::cout << e << " ";
+        std::cout << std::endl;
+    }
+
+    // Increment the value at index, and set right positions to left + 1
+    void inc(int index) {
+        int x = answer[index];
+        for (int i = index; i < m; ++i)
+            answer[i] = ++x;
+        assert(answer.back() <= max_value);
+    }
+
+    const std::vector<int> getAnswer() {
+        return answer;
+    }
+
+    // Generate next combination, return false if reached the end
+    bool next()
+    {
+        total++;
+        for (int i = m - 1, j = 0; i >= 0; --i, ++j) {
+            int x = answer[i];
+            if (max_value - x > j)   // After incrementing this position, the right j positions can still form a sorted sequence
+            {
+                inc(i);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 #endif // ___UTIL_HPP_
